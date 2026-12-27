@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       test_only:
-        description: 'Discordへのテスト通知のみ'
+        description: 'Discord接続テスト'
         type: boolean
         default: true
 
@@ -34,18 +34,42 @@ jobs:
           import os
           import json
           import urllib.request
+          import urllib.error
+          from urllib.parse import urlparse
           from pathlib import Path
           from datetime import datetime, timezone, timedelta
 
           JST = timezone(timedelta(hours=9))
           BASE = "https://splatoon3.ink/data/"
-          WEBHOOK = os.environ["DISCORD_WEBHOOK_URL"]
+          WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
           STATE = Path("notified.json")
+
+          USER_AGENT = (
+              "DiscordBot "
+              "(https://github.com/0714naga-cloud/splatoon-area-notifier, 1.1)"
+          )
+
+          parsed = urlparse(WEBHOOK)
+
+          if (
+              parsed.scheme != "https"
+              or parsed.hostname not in (
+                  "discord.com",
+                  "discordapp.com"
+              )
+              or not parsed.path.startswith("/api/webhooks/")
+          ):
+              raise SystemExit(
+                  "ERROR: Check DISCORD_WEBHOOK_URL in GitHub Secrets."
+              )
 
           def get_json(url):
               req = urllib.request.Request(
                   url,
-                  headers={"User-Agent": "SplatoonAreaNotifier/1.0"}
+                  headers={
+                      "User-Agent": USER_AGENT,
+                      "Accept": "application/json"
+                  }
               )
               with urllib.request.urlopen(req, timeout=30) as res:
                   return json.load(res)
@@ -55,15 +79,47 @@ jobs:
                   "username": "ガチエリア通知Bot",
                   "content": content,
                   "allowed_mentions": {"parse": []}
-              }).encode("utf-8")
+              }, ensure_ascii=False).encode("utf-8")
+
               req = urllib.request.Request(
                   WEBHOOK,
                   data=payload,
-                  headers={"Content-Type": "application/json"},
+                  headers={
+                      "Content-Type": "application/json",
+                      "User-Agent": USER_AGENT,
+                      "Accept": "application/json"
+                  },
                   method="POST"
               )
-              with urllib.request.urlopen(req, timeout=30) as res:
-                  print("Discord notification:", res.status)
+
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as res:
+                      print("Discord notification:", res.status)
+
+              except urllib.error.HTTPError as e:
+                  print("Discord HTTP status:", e.code)
+
+                  try:
+                      details = json.loads(e.read().decode("utf-8"))
+                      code = details.get("code")
+                      if isinstance(code, int):
+                          print("Discord error code:", code)
+                  except Exception:
+                      pass
+
+                  if e.code == 403:
+                      print("Discord rejected the request.")
+                  elif e.code == 404:
+                      print("Webhook not found. Check the URL.")
+                  elif e.code == 401:
+                      print("Webhook authentication failed.")
+                  elif e.code == 429:
+                      print("Discord rate limit reached.")
+
+                  raise SystemExit(1)
+
+              except urllib.error.URLError:
+                  raise SystemExit("Discord connection failed.")
 
           if os.getenv("TEST_ONLY", "").lower() == "true":
               send(
@@ -75,7 +131,7 @@ jobs:
 
           schedules = get_json(BASE + "schedules.json")
           locale = get_json(BASE + "locale/ja-JP.json")
-          stage_names = locale.get("stages", {})
+          names = locale.get("stages", {})
 
           nodes = schedules["data"]["bankaraSchedules"]["nodes"]
 
@@ -86,6 +142,7 @@ jobs:
 
           now = datetime.now(JST)
           weekdays = "月火水木金土日"
+          count = 0
 
           for node in nodes:
               start = datetime.fromisoformat(
@@ -110,20 +167,25 @@ jobs:
                       continue
 
                   rule = setting.get("vsRule") or {}
+
                   if rule.get("rule") != "AREA":
                       continue
 
                   key = start.isoformat()
+
                   if key in notified:
                       continue
 
                   stages = []
+
                   for stage in setting.get("vsStages", []):
-                      translated = stage_names.get(
-                          stage.get("id"), {}
-                      )
+                      translated = names.get(stage.get("id"), {})
+
+                      if isinstance(translated, dict):
+                          translated = translated.get("name")
+
                       stages.append(
-                          translated.get("name")
+                          translated
                           or stage.get("name")
                           or "不明"
                       )
@@ -134,6 +196,7 @@ jobs:
                   )
 
                   end_text = end.strftime("%H:%M")
+
                   if end.date() != start.date():
                       end_text = "翌" + end_text
 
@@ -151,7 +214,9 @@ jobs:
                   )
 
                   send(message)
+
                   notified.add(key)
+                  count += 1
 
                   STATE.write_text(
                       json.dumps(
@@ -163,6 +228,7 @@ jobs:
                   )
 
           print("Schedule check completed.")
+          print("New notifications:", count)
           PY
 
       - name: Save notification history
@@ -177,4 +243,3 @@ jobs:
               git push
             fi
           fi
-
