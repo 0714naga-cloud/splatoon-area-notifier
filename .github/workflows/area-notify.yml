@@ -1,5 +1,4 @@
 name: Splatoon Area Notifier
-
 on:
   schedule:
     - cron: '0 3 * * *'
@@ -9,536 +8,183 @@ on:
         description: '画像プレビューのテスト投稿'
         type: boolean
         default: true
-
 permissions:
   contents: write
-
 concurrency:
   group: splatoon-area-notifier
   cancel-in-progress: false
-
 jobs:
   notify:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
       - name: Install image tools
         run: |
-          pip install pillow requests
+          python -m pip install pillow requests
           sudo apt-get update
           sudo apt-get install -y fonts-noto-cjk
-
       - name: Generate Splatoon schedule
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           TEST_ONLY: ${{ inputs.test_only }}
         run: |
-          python3 <<'PY'
-          import os
-          import json
-          import requests
-          from io import BytesIO
+          python - <<'PY'
+          import os, json, requests
           from pathlib import Path
+          from io import BytesIO
           from collections import defaultdict
           from functools import lru_cache
           from urllib.parse import urlparse, urljoin
-          from datetime import datetime, timezone, timedelta
+          from datetime import datetime, timedelta, timezone
           from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-          JST = timezone(timedelta(hours=9))
-          BASE = "https://splatoon3.ink/"
-          WEBHOOK = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
-          TEST = os.getenv("TEST_ONLY", "").lower() == "true"
-          STATE = Path("notified.json")
+          base = "https://splatoon3.ink/"
+          test = os.getenv("TEST_ONLY","").lower()=="true"
+          hook = os.environ["DISCORD_WEBHOOK_URL"].strip()
+          u = urlparse(hook)
+          if u.scheme!="https" or u.hostname not in ("discord.com","discordapp.com") or not u.path.startswith("/api/webhooks/"):
+              raise SystemExit("Check DISCORD_WEBHOOK_URL")
+          s = requests.Session()
+          s.headers["User-Agent"]="DiscordBot (https://github.com/0714naga-cloud/splatoon-area-notifier, 4.0)"
+          def fetch(path):
+              r=s.get(urljoin(base,path),timeout=20)
+              r.raise_for_status()
+              return r.content
 
-          USER_AGENT = (
-              "DiscordBot "
-              "(https://github.com/0714naga-cloud/splatoon-area-notifier, 3.0)"
-          )
+          data=json.loads(fetch("data/schedules.json"))["data"]
+          names=json.loads(fetch("data/locale/ja-JP.json"))["stages"]
+          index={v["id"]:v for v in data["vsStages"]["nodes"]}
+          state=Path("notified.json")
+          history={k if "|" in k else "OPEN|"+k for k in json.loads(state.read_text())} if state.exists() else set()
+          tz=timezone(timedelta(hours=9))
+          now=datetime.now(tz)
+          days=defaultdict(lambda:defaultdict(dict))
+          def add(n,m,v):
+              if not v or (v.get("vsRule") or {}).get("rule")!="AREA": return
+              a,b=[datetime.fromisoformat(n[k]).astimezone(tz) for k in ("startTime","endTime")]
+              key=m+"|"+a.isoformat()
+              if b<=now or (not test and key in history): return
+              days[a.date()][m][key]=(a,b,v["vsStages"])
 
-          parsed = urlparse(WEBHOOK)
+          for n in data["bankaraSchedules"]["nodes"]:
+              for v in n.get("bankaraMatchSettings") or []:
+                  if v and (v.get("bankaraMode") or v.get("mode"))=="OPEN": add(n,"OPEN",v)
+          for n in data["xSchedules"]["nodes"]: add(n,"X",n.get("xMatchSetting"))
 
-          if (
-              parsed.scheme != "https"
-              or parsed.hostname not in ("discord.com", "discordapp.com")
-              or not parsed.path.startswith("/api/webhooks/")
-          ):
-              raise SystemExit("Invalid Discord Webhook URL.")
+          try:
+              dela=fetch("https://raw.githubusercontent.com/google/fonts/main/ofl/delagothicone/DelaGothicOne-Regular.ttf")
+              ImageFont.truetype(BytesIO(dela),32)
+          except (requests.RequestException,OSError):
+              dela=None
+              print("Using Noto Sans CJK")
+          @lru_cache(None)
+          def font(size):
+              return ImageFont.truetype(BytesIO(dela) if dela else "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",size)
 
-          session = requests.Session()
-          session.headers.update({"User-Agent": USER_AGENT})
+          def label(d,x,y,txt,size,color,width,center=False,stroke=0):
+              while size>14:
+                  f=font(size)
+                  l,t,r,b=d.textbbox((0,0),txt,font=f)
+                  if r-l+2*stroke<=width: break
+                  size-=1
+              d.text((x-l-((r-l)//2 if center else 0),y-(t+b)//2),txt,font=f,fill=color,stroke_width=stroke,stroke_fill="#080910")
 
-          def get_json(path):
-              res = session.get(
-                  BASE + path,
-                  timeout=30
-              )
-              res.raise_for_status()
-              return res.json()
-
-          data = get_json("data/schedules.json")["data"]
-          locale = get_json("data/locale/ja-JP.json")
-          names = locale.get("stages", {})
-
-          stage_index = {
-              stage["id"]: stage
-              for stage in data.get("vsStages", {}).get("nodes", [])
-              if stage.get("id")
-          }
-
-          old_history = (
-              json.loads(STATE.read_text(encoding="utf-8"))
-              if STATE.exists() else []
-          )
-
-          notified = {
-              item if "|" in item else "OPEN|" + item
-              for item in old_history
-          }
-
-          now = datetime.now(JST)
-          weekdays = "月火水木金土日"
-          priority_hours = {19, 21, 23}
-          groups = defaultdict(lambda: defaultdict(list))
-          pending = set()
-
-          def stage_name(stage):
-              translated = names.get(stage.get("id"), {})
-
-              if isinstance(translated, dict):
-                  translated = translated.get("name")
-
-              return translated or stage.get("name") or "不明"
-
-          def stage_url(stage):
-              indexed = stage_index.get(stage.get("id"), {})
-
-              for source in (indexed, stage):
-                  for field in (
-                      "originalImage",
-                      "image",
-                      "thumbnailImage"
-                  ):
-                      image = source.get(field)
-
-                      if isinstance(image, dict):
-                          image = image.get("url")
-
-                      if isinstance(image, str) and image:
-                          return urljoin(BASE, image)
-
-              return None
-
-          def collect(node, setting, mode):
-              if not setting:
-                  return
-
-              if (setting.get("vsRule") or {}).get("rule") != "AREA":
-                  return
-
-              start = datetime.fromisoformat(
-                  node["startTime"].replace("Z", "+00:00")
-              ).astimezone(JST)
-
-              end = datetime.fromisoformat(
-                  node["endTime"].replace("Z", "+00:00")
-              ).astimezone(JST)
-
-              if end <= now:
-                  return
-
-              key = mode + "|" + start.isoformat()
-
-              if (not TEST and key in notified) or key in pending:
-                  return
-
-              pending.add(key)
-
-              stages = [
-                  {
-                      "name": stage_name(stage),
-                      "url": stage_url(stage)
-                  }
-                  for stage in setting.get("vsStages", [])
-              ]
-
-              end_text = end.strftime("%H:%M")
-
-              if end.date() != start.date():
-                  end_text = "翌" + end_text
-
-              groups[start.date()][mode].append({
-                  "start": start,
-                  "key": key,
-                  "time": f"{start:%H:%M}〜{end_text}",
-                  "priority": start.hour in priority_hours,
-                  "active": start <= now < end,
-                  "stages": stages
-              })
-
-          for node in data["bankaraSchedules"]["nodes"]:
-              for setting in node.get("bankaraMatchSettings") or []:
-                  if not setting:
-                      continue
-
-                  mode = (
-                      setting.get("bankaraMode")
-                      or setting.get("mode")
-                  )
-
-                  if mode == "OPEN":
-                      collect(node, setting, "OPEN")
-
-          for node in data["xSchedules"]["nodes"]:
-              collect(node, node.get("xMatchSetting"), "X")
-
-          FONT_ROOT = "/usr/share/fonts/opentype/noto/"
-
-          @lru_cache(maxsize=100)
-          def font(size, bold=False):
-              filename = (
-                  "NotoSansCJK-Bold.ttc"
-                  if bold else "NotoSansCJK-Regular.ttc"
-              )
-              return ImageFont.truetype(
-                  FONT_ROOT + filename,
-                  size,
-                  index=0
-              )
-
-          @lru_cache(maxsize=100)
-          def load_stage(url):
-              if not url:
-                  return None
-
-              parsed = urlparse(url)
-              host = parsed.hostname or ""
-
-              if parsed.scheme != "https":
-                  return None
-              if not (
-                  host in ("splatoon3.ink", "assets.splatoon3.ink")
-                  or host.endswith(".nintendo.net")
-                  or host.endswith(".nintendo.com")
-              ):
-                  return None
-
+          @lru_cache(60)
+          def photo(url):
+              p=urlparse(url)
+              if p.scheme!="https" or p.hostname not in ("assets.splatoon3.ink","splatoon3.ink"): return None
               try:
-                  res = session.get(url, timeout=15)
-                  res.raise_for_status()
-
-                  with Image.open(BytesIO(res.content)) as img:
-                      return img.convert("RGB")
-              except Exception:
-                  print("Stage image unavailable.")
+                  with Image.open(BytesIO(fetch(url))) as im:
+                      return ImageOps.fit(im.convert("RGB"),(664,374),Image.Resampling.LANCZOS)
+              except (requests.RequestException,OSError,ValueError) as e:
+                  print("Stage image:",type(e).__name__)
                   return None
 
-          def draw_text(draw, xy, text, color, size,
-                        max_width, bold=False):
-              f = font(size, bold)
+          def tile(stage):
+              im=None
+              for src in (index.get(stage["id"],{}),stage):
+                  for field in ("originalImage","image","thumbnailImage"):
+                      v=src.get(field)
+                      url=v.get("url") if isinstance(v,dict) else v
+                      if url: im=photo(urljoin(base,url))
+                      if im is not None: break
+                  if im is not None: break
+              if im is None:
+                  im=Image.new("RGB",(664,374),"#29293b")
+                  label(ImageDraw.Draw(im),332,146,"画像取得不可",34,"white",620,True)
+              im=im.copy()
+              d=ImageDraw.Draw(im,"RGBA")
+              name=names.get(stage["id"])
+              if isinstance(name,dict): name=name.get("name")
+              text=name or stage["name"]
+              size=37
+              while size>14:
+                  f=font(size)
+                  l,t,r,b=d.textbbox((0,0),text,font=f)
+                  if r-l<=616: break
+                  size-=1
+              x=332-(r-l)//2
+              y=334-(b-t)//2
+              d.rounded_rectangle((x-14,y-9,x+r-l+13,y+b-t+8),radius=9,fill="#000000")
+              d.text((x-l,y-t),text,font=f,fill="#ffffff")
+              return im
 
-              while (
-                  draw.textlength(text, font=f) > max_width
-                  and size > 12
-              ):
-                  size -= 1
-                  f = font(size, bold)
+          def render(day,group):
+              modes=[m for m in ("OPEN","X") if group.get(m)]
+              h=220+sum(132+496*len(group[m]) for m in modes)
+              img=Image.new("RGB",(1440,h),"#151522")
+              d=ImageDraw.Draw(img)
+              gold="#ffda50"
+              label(d,46,53,"SPLATOON 3",32,"#bdbdd7",550)
+              label(d,42,132,"ガチエリア",86,"white",710)
+              label(d,1110,105,f"{day.month:02d}.{day.day:02d}（{'月火水木金土日'[day.weekday()]}）",72,gold,550,True)
+              mask=Image.new("L",(664,374))
+              ImageDraw.Draw(mask).rounded_rectangle((0,0,663,373),radius=22,fill=255)
+              y=206
+              for m in modes:
+                  title,c=("バンカラマッチ（オープン）","#ff994f") if m=="OPEN" else ("Xマッチ","#8be995")
+                  d.rounded_rectangle((30,y,1410,y+96),22,c)
+                  label(d,64,y+48,title,51,"#13131e",1300)
+                  y+=108
+                  for a,b,stages in sorted(group[m].values()):
+                      hot=a.hour in (19,21,23)
+                      d.rounded_rectangle((30,y,1410,y+478),29,"#352b1c" if hot else "#242437",outline=gold if hot else None,width=5)
+                      if hot: d.polygon([(86+dx,y+45+dy) for dx,dy in [(0,-28),(8,-9),(29,-9),(12,5),(18,26),(0,14),(-18,26),(-12,5),(-29,-9),(-8,-9)]],fill=gold)
+                      txt=a.strftime("%H:%M")+"〜"+("翌" if b.date()!=day else "")+b.strftime("%H:%M")
+                      label(d,132 if hot else 60,y+45,txt,51,gold if hot else "white",1000)
+                      if a<=now<b: label(d,1260,y+45,"開催中",36,c,240,True)
+                      for i,stage in enumerate(stages[:2]):
+                          img.paste(tile(stage),(48+680*i,y+86),mask)
+                      y+=496
+                  y+=24
+              out=BytesIO()
+              img.save(out,"PNG")
+              if out.tell()>9500000:
+                  out=BytesIO()
+                  img=img.resize((1080,round(h*.75)),Image.Resampling.LANCZOS)
+                  img.save(out,"PNG",optimize=True)
+              return out.getvalue()
 
-              draw.text(xy, text, fill=color, font=f)
-
-          def render(day, modes):
-              width = 1200
-              margin = 36
-              row_height = 274
-              mode_height = 78
-              header_height = 172
-
-              active_modes = [
-                  mode for mode in ("OPEN", "X")
-                  if modes.get(mode)
-              ]
-
-              height = header_height + 36
-
-              for mode in active_modes:
-                  height += mode_height
-                  height += len(modes[mode]) * row_height
-                  height += 26
-
-              canvas = Image.new(
-                  "RGB",
-                  (width, height),
-                  "#151821"
-              )
-
-              draw = ImageDraw.Draw(canvas)
-
-              white = "#F5F7FB"
-              muted = "#A6AFBF"
-              gold = "#FFD36C"
-
-              draw.text(
-                  (margin, 22),
-                  "SPLATOON 3",
-                  font=font(26, True),
-                  fill=muted
-              )
-
-              draw.text(
-                  (margin, 55),
-                  "ガチエリア",
-                  font=font(58, True),
-                  fill=white
-              )
-
-              date_text = f"{day.month:02d}.{day.day:02d}"
-
-              draw.text(
-                  (width - margin, 28),
-                  date_text,
-                  font=font(64, True),
-                  fill=white,
-                  anchor="ra"
-              )
-
-              weekday = weekdays[day.weekday()] + "曜日"
-
-              draw.text(
-                  (width - margin, 110),
-                  weekday,
-                  font=font(25),
-                  fill=muted,
-                  anchor="ra"
-              )
-
-              draw.line(
-                  (margin, 148, width - margin, 148),
-                  fill="#363B49",
-                  width=3
-              )
-
-              y = header_height
-
-              labels = {
-                  "OPEN": "バンカラマッチ（オープン）",
-                  "X": "Xマッチ"
-              }
-
-              colors = {
-                  "OPEN": "#F49A47",
-                  "X": "#A4DB66"
-              }
-
-              for mode in active_modes:
-                  draw.rounded_rectangle(
-                      (margin, y, width - margin, y + 59),
-                      radius=12,
-                      fill=colors[mode]
-                  )
-
-                  draw.text(
-                      (margin + 20, y + 9),
-                      labels[mode],
-                      font=font(30, True),
-                      fill="#151821"
-                  )
-
-                  y += mode_height
-
-                  entries = sorted(
-                      modes[mode],
-                      key=lambda row: row["start"]
-                  )
-
-                  for entry in entries:
-                      hot = entry["priority"]
-
-                      bg = "#38301F" if hot else "#252936"
-                      fg = gold if hot else white
-
-                      draw.rounded_rectangle(
-                          (
-                              margin,
-                              y,
-                              width - margin,
-                              y + row_height - 14
-                          ),
-                          radius=17,
-                          fill=bg,
-                          outline=gold if hot else "#343A48",
-                          width=3 if hot else 1
-                      )
-
-                      time_text = entry["time"]
-
-                      if hot:
-                          time_text = "★ " + time_text
-
-                      if entry["active"]:
-                          time_text += "（開催中）"
-
-                      draw_text(
-                          draw,
-                          (margin + 20, y + 9),
-                          time_text,
-                          fg,
-                          36,
-                          width - 120,
-                          True
-                      )
-
-                      inner = width - 2 * margin - 40
-                      gap = 18
-                      card_w = (inner - gap) // 2
-                      image_h = 153
-
-                      stages = list(entry["stages"][:2])
-
-                      while len(stages) < 2:
-                          stages.append({
-                              "name": "不明",
-                              "url": None
-                          })
-
-                      for i, stage in enumerate(stages):
-                          x = margin + 20 + i * (card_w + gap)
-                          iy = y + 66
-
-                          draw.rounded_rectangle(
-                              (
-                                  x,
-                                  iy,
-                                  x + card_w,
-                                  iy + image_h
-                              ),
-                              radius=10,
-                              fill="#10131B"
-                          )
-
-                          img = load_stage(stage["url"])
-
-                          if img is not None:
-                              fitted = ImageOps.contain(
-                                  img,
-                                  (card_w, image_h),
-                                  Image.Resampling.LANCZOS
-                              )
-
-                              px = x + (card_w - fitted.width) // 2
-                              py = iy + (image_h - fitted.height) // 2
-
-                              canvas.paste(fitted, (px, py))
-
-                          else:
-                              draw.text(
-                                  (
-                                      x + card_w // 2,
-                                      iy + image_h // 2
-                                  ),
-                                  "画像取得不可",
-                                  font=font(24),
-                                  fill=muted,
-                                  anchor="mm"
-                              )
-
-                          draw_text(
-                              draw,
-                              (x, iy + image_h + 5),
-                              stage["name"],
-                              white,
-                              25,
-                              card_w,
-                              True
-                          )
-
-                      y += row_height
-
-                  y += 26
-
-              output = BytesIO()
-              canvas.save(output, format="PNG", optimize=True)
-              output.seek(0)
-              return output
-
-          def send_image(day, image):
-              payload = {
-                  "username": "ガチエリア通知Bot",
-                  "allowed_mentions": {"parse": []}
-              }
-
-              if TEST:
-                  payload["content"] = "画像通知プレビューテスト"
-
-              filename = f"splatoon-{day.isoformat()}.png"
-
+          def post(day,png):
+              payload={"username":"ガチエリア通知Bot","allowed_mentions":{"parse":[]}}
+              if test: payload["content"]="画像通知プレビューテスト"
               try:
-                  res = session.post(
-                      WEBHOOK,
-                      data={
-                          "payload_json": json.dumps(
-                              payload,
-                              ensure_ascii=False
-                          )
-                      },
-                      files={
-                          "files[0]": (
-                              filename,
-                              image,
-                              "image/png"
-                          )
-                      },
-                      timeout=60
-                  )
-
-                  if not 200 <= res.status_code < 300:
-                      print("Discord HTTP status:", res.status_code)
-                      raise SystemExit(1)
-
-                  print("Discord notification:", res.status_code)
-
+                  res=s.post(hook,params={"wait":"true"},data={"payload_json":json.dumps(payload)},files={"files[0]":(f"splatoon-{day}.png",png,"image/png")},timeout=60,allow_redirects=False)
               except requests.RequestException:
-                  raise SystemExit("Discord connection failed.")
+                  raise SystemExit("Discord connection failed") from None
+              if not 200<=res.status_code<300: raise SystemExit(f"Discord HTTP {res.status_code}")
 
-          dates = sorted(groups)
-
-          if TEST:
-              dates = dates[:1]
-
-          count = 0
-
-          for day in dates:
-              image = render(day, groups[day])
-              send_image(day, image)
-
-              if not TEST:
-                  for entries in groups[day].values():
-                      for entry in entries:
-                          notified.add(entry["key"])
-                          count += 1
-
-                  STATE.write_text(
-                      json.dumps(
-                          sorted(notified),
-                          ensure_ascii=False,
-                          indent=2
-                      ),
-                      encoding="utf-8"
-                  )
-
-          print("Schedule check completed.")
-          print("New notifications:", count)
-
-          if not dates:
-              print("No matching schedules.")
+          for day in sorted(days):
+              post(day,render(day,days[day]))
+              if test: break
+              for rows in days[day].values(): history.update(rows)
+              state.write_text(json.dumps(sorted(history),indent=2))
+          if not days: print("No matching slots")
           PY
-
       - name: Save notification history
         if: always()
         run: |
