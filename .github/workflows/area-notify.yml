@@ -2,7 +2,7 @@ name: Splatoon Area Notifier
 
 on:
   schedule:
-    - cron: '0 6 * * *'
+    - cron: '0 3 * * *'
   workflow_dispatch:
     inputs:
       test_only:
@@ -37,6 +37,7 @@ jobs:
           import urllib.error
           from urllib.parse import urlparse
           from pathlib import Path
+          from collections import defaultdict
           from datetime import datetime, timezone, timedelta
 
           JST = timezone(timedelta(hours=9))
@@ -46,22 +47,17 @@ jobs:
 
           USER_AGENT = (
               "DiscordBot "
-              "(https://github.com/0714naga-cloud/splatoon-area-notifier, 1.1)"
+              "(https://github.com/0714naga-cloud/splatoon-area-notifier, 2.0)"
           )
 
           parsed = urlparse(WEBHOOK)
 
           if (
               parsed.scheme != "https"
-              or parsed.hostname not in (
-                  "discord.com",
-                  "discordapp.com"
-              )
+              or parsed.hostname not in ("discord.com", "discordapp.com")
               or not parsed.path.startswith("/api/webhooks/")
           ):
-              raise SystemExit(
-                  "ERROR: Check DISCORD_WEBHOOK_URL in GitHub Secrets."
-              )
+              raise SystemExit("Invalid Discord Webhook URL.")
 
           def get_json(url):
               req = urllib.request.Request(
@@ -95,56 +91,64 @@ jobs:
               try:
                   with urllib.request.urlopen(req, timeout=30) as res:
                       print("Discord notification:", res.status)
-
               except urllib.error.HTTPError as e:
                   print("Discord HTTP status:", e.code)
-
-                  try:
-                      details = json.loads(e.read().decode("utf-8"))
-                      code = details.get("code")
-                      if isinstance(code, int):
-                          print("Discord error code:", code)
-                  except Exception:
-                      pass
-
-                  if e.code == 403:
-                      print("Discord rejected the request.")
-                  elif e.code == 404:
-                      print("Webhook not found. Check the URL.")
-                  elif e.code == 401:
-                      print("Webhook authentication failed.")
-                  elif e.code == 429:
-                      print("Discord rate limit reached.")
-
                   raise SystemExit(1)
-
               except urllib.error.URLError:
                   raise SystemExit("Discord connection failed.")
 
           if os.getenv("TEST_ONLY", "").lower() == "true":
               send(
-                  "🦑 **ガチエリア通知Bot 接続テスト**\n"
-                  "Discordとの接続に成功しました！\n"
-                  "毎日15時にスケジュールを確認します。"
+                  "🦑 **ガチエリア通知Bot 接続テスト**\n\n"
+                  "新しい設定で接続に成功しました！\n"
+                  "⏰ 毎日12:00に確認\n"
+                  "🟠 オープン：全時間帯\n"
+                  "🟢 Xマッチ：全時間帯\n"
+                  "🔥 19時・21時・23時を強調"
               )
               raise SystemExit(0)
 
           schedules = get_json(BASE + "schedules.json")
           locale = get_json(BASE + "locale/ja-JP.json")
+
+          data = schedules["data"]
           names = locale.get("stages", {})
 
-          nodes = schedules["data"]["bankaraSchedules"]["nodes"]
-
-          notified = set(
-              json.loads(STATE.read_text())
+          old_history = (
+              json.loads(STATE.read_text(encoding="utf-8"))
               if STATE.exists() else []
           )
 
+          notified = {
+              item if "|" in item else "OPEN|" + item
+              for item in old_history
+          }
+
           now = datetime.now(JST)
           weekdays = "月火水木金土日"
-          count = 0
+          priority_hours = {19, 21, 23}
+          groups = defaultdict(list)
+          pending = set()
 
-          for node in nodes:
+          def stage_name(stage):
+              translated = names.get(stage.get("id"), {})
+
+              if isinstance(translated, dict):
+                  translated = translated.get("name")
+
+              return (
+                  translated
+                  or stage.get("name")
+                  or "不明"
+              )
+
+          def collect(node, setting, mode):
+              if not setting:
+                  return
+
+              if (setting.get("vsRule") or {}).get("rule") != "AREA":
+                  return
+
               start = datetime.fromisoformat(
                   node["startTime"].replace("Z", "+00:00")
               ).astimezone(JST)
@@ -153,82 +157,108 @@ jobs:
                   node["endTime"].replace("Z", "+00:00")
               ).astimezone(JST)
 
-              if start <= now:
-                  continue
+              if end <= now:
+                  return
 
-              if start.hour not in (21, 23) or start.minute != 0:
-                  continue
+              key = mode + "|" + start.isoformat()
 
+              if key in notified or key in pending:
+                  return
+
+              pending.add(key)
+
+              stages = [
+                  stage_name(stage)
+                  for stage in setting.get("vsStages", [])
+              ]
+
+              end_text = end.strftime("%H:%M")
+
+              if end.date() != start.date():
+                  end_text = "翌" + end_text
+
+              time_text = f"{start:%H:%M}〜{end_text}"
+
+              if start.hour in priority_hours:
+                  time_text = f"🔥 **{time_text}**"
+
+              if start <= now < end:
+                  time_text += "（開催中）"
+
+              stage_text = "・".join(stages) or "不明"
+              line = f"{time_text}\n　{stage_text}"
+
+              groups[(start.date(), mode)].append(
+                  (start, key, line)
+              )
+
+          for node in data["bankaraSchedules"]["nodes"]:
               for setting in node.get("bankaraMatchSettings") or []:
                   if not setting:
                       continue
 
-                  if setting.get("bankaraMode") != "OPEN":
-                      continue
-
-                  rule = setting.get("vsRule") or {}
-
-                  if rule.get("rule") != "AREA":
-                      continue
-
-                  key = start.isoformat()
-
-                  if key in notified:
-                      continue
-
-                  stages = []
-
-                  for stage in setting.get("vsStages", []):
-                      translated = names.get(stage.get("id"), {})
-
-                      if isinstance(translated, dict):
-                          translated = translated.get("name")
-
-                      stages.append(
-                          translated
-                          or stage.get("name")
-                          or "不明"
-                      )
-
-                  day = (
-                      f"{start.year}年{start.month}月{start.day}日"
-                      f"（{weekdays[start.weekday()]}）"
+                  mode = (
+                      setting.get("bankaraMode")
+                      or setting.get("mode")
                   )
 
-                  end_text = end.strftime("%H:%M")
+                  if mode == "OPEN":
+                      collect(node, setting, "OPEN")
 
-                  if end.date() != start.date():
-                      end_text = "翌" + end_text
+          for node in data["xSchedules"]["nodes"]:
+              collect(
+                  node,
+                  node.get("xMatchSetting"),
+                  "X"
+              )
 
-                  stage_text = "\n".join(
-                      "・" + name for name in stages
-                  )
+          labels = {
+              "OPEN": "🟠 バンカラマッチ（オープン）",
+              "X": "🟢 Xマッチ"
+          }
 
-                  message = (
-                      "🦑 **ガチエリア開催情報**\n\n"
-                      f"📅 {day}\n"
-                      f"⏰ {start:%H:%M}〜{end_text}\n"
-                      "🎮 バンカラマッチ（オープン）\n\n"
-                      f"**ステージ**\n{stage_text}\n\n"
-                      "情報元：https://splatoon3.ink/"
-                  )
+          count = 0
 
-                  send(message)
+          for day, mode in sorted(groups):
+              entries = sorted(groups[(day, mode)])
 
+              date_text = (
+                  f"{day.year}年{day.month}月{day.day}日"
+                  f"（{weekdays[day.weekday()]}）"
+              )
+
+              header = (
+                  f"🦑 **{date_text} ガチエリア開催情報**\n\n"
+                  f"**{labels[mode]}**\n\n"
+              )
+
+              body = "\n\n".join(
+                  line for _, _, line in entries
+              )
+
+              message = (
+                  header + body +
+                  "\n\n情報元：https://splatoon3.ink/"
+              )
+
+              send(message)
+
+              for _, key, _ in entries:
                   notified.add(key)
                   count += 1
 
-                  STATE.write_text(
-                      json.dumps(
-                          sorted(notified),
-                          ensure_ascii=False,
-                          indent=2
-                      ),
-                      encoding="utf-8"
-                  )
+              STATE.write_text(
+                  json.dumps(
+                      sorted(notified),
+                      ensure_ascii=False,
+                      indent=2
+                  ),
+                  encoding="utf-8"
+              )
 
           print("Schedule check completed.")
           print("New notifications:", count)
+
           PY
 
       - name: Save notification history
