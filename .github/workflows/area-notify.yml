@@ -224,7 +224,7 @@ jobs:
               if parsed.scheme != "https":
                   return None
               if not (
-                  host == "splatoon3.ink"
+                  host in ("splatoon3.ink", "assets.splatoon3.ink")
                   or host.endswith(".nintendo.net")
                   or host.endswith(".nintendo.com")
               ):
